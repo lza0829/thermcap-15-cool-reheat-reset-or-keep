@@ -14,6 +14,21 @@ class WriteIn(BaseModel):
 
 class LoadIn(BaseModel):
     delta_c: float = 8.0
+    confirm: bool = True
+    payload: str | None = Field(default=None, max_length=64)
+
+
+class PolicyIn(BaseModel):
+    mode: str
+
+
+class HalfReheatIn(BaseModel):
+    payload: str = Field(default="半15", min_length=1, max_length=64)
+
+
+class ControlIn(BaseModel):
+    payload: str = Field(default="静冷15甲", min_length=1, max_length=64)
+    seconds: int = 15
 
 
 class CoolTickIn(BaseModel):
@@ -135,26 +150,62 @@ def list_load():
 
 @router.post("/负载/加压")
 def load_up(body: LoadIn):
+    """再热入口：抬温成功只按一种听法结算冷却秒；失败则剩余与探温同回抬温前。"""
     with db() as conn:
         bid = th.active_board_id(conn)
         delta = float(body.delta_c)
+        mode = th.get_policy(conn, bid)
+        stamp = now()
+        before = th.cool_snapshot(conn, bid)
+        payload = body.payload or th.default_payloads(th.reheat_round(conn, bid))[0]
+        if not body.confirm:
+            # 半截水位：加压未确认，不改剩余、不改探温
+            conn.execute(
+                "INSERT INTO load_log(board_id, action, delta_c, result, at) VALUES (?,?,?,?,?)",
+                (bid, "加压", delta, "未确认", stamp),
+            )
+            th.add_event(conn, bid, "半截再热", f"{mode}|未确认|{payload}", stamp)
+            after = th.cool_snapshot(conn, bid)
+            th.record_reheat(
+                conn, bid, before, after, mode, payload, ok=False,
+                note="加压未确认，剩余与探温同回抬温前", stamp=stamp,
+            )
+            th.refresh_verify(conn, bid)
+            return {"结果": "未确认", "抬温": "未确认", "听法": mode, "冷却": after, "改档": "无"}
         conn.execute(
             "UPDATE probes SET celsius = celsius + ?, at=? WHERE board_id=? AND alive='是'",
-            (delta, now(), bid),
+            (delta, stamp, bid),
         )
         conn.execute(
             "INSERT INTO load_log(board_id, action, delta_c, result, at) VALUES (?,?,?,?,?)",
-            (bid, "加压", delta, "成功", now()),
+            (bid, "加压", delta, "成功", stamp),
         )
-        th.add_event(conn, bid, "加压", f"+{delta}")
+        th.add_event(conn, bid, "加压", f"+{delta}", stamp)
         th.maybe_auto_tier(conn, bid)
-        # start cool clock if heated
-        cool_sec = int(th.get_rules(conn)["cool_seconds"])
-        conn.execute(
-            "UPDATE cool_state SET remain_sec=? WHERE board_id=?", (cool_sec, bid)
+        remain_after = th.apply_reheat_clock(conn, bid, mode, before["remain_sec"], before["full_sec"])
+        after = th.cool_snapshot(conn, bid)
+        th.record_reheat(
+            conn, bid, before, after, mode, payload, ok=True,
+            note="抬温成功", stamp=stamp,
         )
         th.refresh_verify(conn, bid)
-        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
+        return {
+            "结果": "成功",
+            "听法": mode,
+            "抬温前剩余": before["remain_sec"],
+            "抬温后剩余": remain_after,
+            "满额": before["full_sec"],
+            "最高": after["max_c"],
+            "档位": after["tier"],
+            "加压计数": after["press_count"],
+        }
+
+
+@router.get("/加压计数")
+def get_press_count():
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        return {"板芯": bid, "加压计数": th.press_count(conn, bid)}
 
 
 @router.post("/负载/卸压")
@@ -189,7 +240,8 @@ def cool_tick(body: CoolTickIn):
     with db() as conn:
         bid = th.active_board_id(conn)
         row = conn.execute("SELECT remain_sec FROM cool_state WHERE board_id=?", (bid,)).fetchone()
-        remain = max(0, int(row["remain_sec"]) - max(0, int(body.seconds)))
+        before = int(row["remain_sec"])
+        remain = max(0, before - max(0, int(body.seconds)))
         conn.execute("UPDATE cool_state SET remain_sec=? WHERE board_id=?", (remain, bid))
         # also gently cool temperature
         conn.execute(
@@ -197,9 +249,129 @@ def cool_tick(body: CoolTickIn):
             (max(1.0, body.seconds * 0.4), now(), bid),
         )
         th.maybe_auto_tier(conn, bid)
+        # 若本轮已抬温，按再热抄本起点核减（抓跳满或旧剩余错账）
+        audit = th.reheat_tick(conn, bid, remain, max(0, int(body.seconds)))
         th.add_event(conn, bid, "冷却滴答", f"剩余{remain}")
         th.refresh_verify(conn, bid)
-        return {"剩余秒": remain, "档位": th.get_tier(conn, bid), "最高": th.max_probe_c(conn, bid)}
+        return {"剩余秒": remain, "档位": th.get_tier(conn, bid), "最高": th.max_probe_c(conn, bid), "再热核": audit}
+
+
+@router.get("/听法")
+def get_policy():
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        return {
+            "板芯": bid,
+            "听法": th.get_policy(conn, bid),
+            "可选": list(th.POLICY_MODES),
+            "满额": th.full_cool_sec(conn),
+            "剩余秒": th.get_cool(conn, bid)["remain_sec"],
+            "旁注": th.SIDE_NOTE,
+        }
+
+
+@router.post("/听法")
+def set_policy(body: PolicyIn):
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        try:
+            mode = th.set_policy(conn, bid, body.mode)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        th.refresh_verify(conn, bid)
+        return {"板芯": bid, "听法": mode}
+
+
+@router.post("/负载/半截")
+def half_reheat(body: HalfReheatIn):
+    """半截水位再热：加压未确认，剩余与探温必须同回抬温前。"""
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        mode = th.get_policy(conn, bid)
+        stamp = now()
+        before = th.cool_snapshot(conn, bid)
+        conn.execute(
+            "INSERT INTO load_log(board_id, action, delta_c, result, at) VALUES (?,?,?,?,?)",
+            (bid, "加压", 0.0, "未确认", stamp),
+        )
+        th.add_event(conn, bid, "半截再热", f"{mode}|未确认|{body.payload}", stamp)
+        after = th.cool_snapshot(conn, bid)
+        rec = th.record_reheat(
+            conn, bid, before, after, mode, body.payload, ok=False,
+            note="加压未确认，剩余与探温同回抬温前", stamp=stamp,
+        )
+        th.refresh_verify(conn, bid)
+        return {"结果": "未确认", "抬温": "未确认", "冷却": after, "抄本": rec}
+
+
+@router.post("/冷却/对照")
+def control_run(body: ControlIn):
+    """静冷15甲：不加压，只让剩余自然滴答，作再热主路径旁证。"""
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        try:
+            out = th.control_cool(conn, bid, body.payload, max(0, int(body.seconds)))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        th.refresh_verify(conn, bid)
+        return out
+
+
+@router.get("/再热抄本")
+def get_reheat_ledger():
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        return {
+            "板芯": bid,
+            "抄本": th.reheat_ledger(conn, bid),
+            "翻听核": th.flip_check(conn, bid),
+            "上一轮": row_dict(th.last_reheat(conn, bid)),
+            "就绪": th.readiness(conn, bid),
+        }
+
+
+@router.get("/同屏")
+def same_screen():
+    """冷却、负载、探温、档位、烫迹、烫核旁读放同一屏；听法格只放听法。"""
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        th.refresh_verify(conn, bid)
+        cool = th.cool_snapshot(conn, bid)
+        ledger = th.reheat_ledger(conn, bid)
+        latest = ledger[-1] if ledger else None
+        events = conn.execute(
+            "SELECT * FROM events WHERE board_id=? ORDER BY id DESC LIMIT 20", (bid,)
+        ).fetchall()
+        proj = conn.execute(
+            "SELECT * FROM verify_proj WHERE board_id=? ORDER BY id DESC LIMIT 1", (bid,)
+        ).fetchall()
+        return {
+            "板芯": bid,
+            "听法": th.get_policy(conn, bid),
+            "听法旁注": th.SIDE_NOTE,
+            "冷却": cool,
+            "负载": [
+                row_dict(r) for r in conn.execute(
+                    "SELECT * FROM load_log WHERE board_id=? ORDER BY id DESC LIMIT 10", (bid,)
+                ).fetchall()
+            ],
+            "探温": {
+                "最高": cool["max_c"],
+                "探头": [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM probes WHERE board_id=? ORDER BY id", (bid,)
+                    ).fetchall()
+                ],
+            },
+            "档位": cool["tier"],
+            "烫迹": [dict(r) for r in events],
+            "烫核旁读": [dict(r) for r in proj],
+            "抄本": ledger,
+            "翻听核": th.flip_check(conn, bid),
+            "就绪": th.readiness(conn, bid),
+            "温度动作旁证": {"急冷标记": cool.get("forced"), "风扇": cool.get("fan")},
+            "上一轮抬温瞬间剩余差": latest["remain_after"] - latest["remain_before"] if latest else None,
+        }
 
 
 @router.get("/预算")

@@ -40,6 +40,12 @@ def seed_if_empty() -> None:
             "VALUES (1, 70.0, 45.0, 20, 5, '否')"
         )
         conn.execute(
+            "INSERT INTO cool_policy(board_id, mode, at) VALUES (1, '清零重计', ?)", (ts,)
+        )
+        conn.execute(
+            "INSERT INTO cool_policy(board_id, mode, at) VALUES (2, '清零重计', ?)", (ts,)
+        )
+        conn.execute(
             "INSERT INTO events(board_id, kind, detail, at) VALUES (1, '种子', '主芯降频待命', ?)",
             (ts,),
         )

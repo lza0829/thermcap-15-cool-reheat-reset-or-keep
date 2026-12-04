@@ -111,5 +111,57 @@ def init_schema(conn: sqlite3.Connection) -> None:
           value TEXT NOT NULL,
           PRIMARY KEY(board_id, key)
         );
+        CREATE TABLE IF NOT EXISTS cool_policy (
+          board_id INTEGER PRIMARY KEY,
+          mode TEXT NOT NULL DEFAULT '清零重计',
+          at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reheat_log (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          round INTEGER NOT NULL,
+          mode TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          ok TEXT NOT NULL,
+          remain_before INTEGER,
+          remain_after INTEGER,
+          full_sec INTEGER,
+          press_before INTEGER,
+          press_after INTEGER,
+          max_before REAL,
+          max_after REAL,
+          tier_before TEXT,
+          tier_after TEXT,
+          side_before INTEGER,
+          side_after INTEGER,
+          note TEXT NOT NULL DEFAULT '',
+          at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reheat_tick (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          reheat_id INTEGER NOT NULL,
+          mode TEXT NOT NULL,
+          seconds INTEGER NOT NULL,
+          remain_before INTEGER NOT NULL,
+          remain_after INTEGER NOT NULL,
+          expected_start INTEGER NOT NULL,
+          expected_after INTEGER NOT NULL,
+          verdict TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cool_ctrl (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          payload TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          remain_before INTEGER,
+          remain_after INTEGER,
+          full_sec INTEGER,
+          max_before REAL,
+          max_after REAL,
+          verdict TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
         '''
     )

@@ -12,6 +12,7 @@ import Trail from "./pages/Trail";
 import Half from "./pages/Half";
 import Verify from "./pages/Verify";
 import Force from "./pages/Force";
+import Reheat from "./pages/Reheat";
 
 const links = [
   ["/", "探温"],
@@ -25,7 +26,8 @@ const links = [
   ["/trail", "烫迹"],
   ["/half", "半烫"],
   ["/verify", "烫核"],
-  ["/force", "急冷"]
+  ["/force", "急冷"],
+  ["/reheat", "再热·同屏"]
 ];
 
 export default function App() {
@@ -59,6 +61,7 @@ export default function App() {
             <Route path="/half" element={<Half />} />
             <Route path="/verify" element={<Verify />} />
             <Route path="/force" element={<Force />} />
+            <Route path="/reheat" element={<Reheat />} />
         </Routes>
       </main>
     </div>
